@@ -48,6 +48,13 @@
 #define FALLBACK_NAME _("Untitled window")
 #define ALL_WORKSPACES ((int) 0xFFFFFFFF)
 
+/* Property precedence for window and icon names. Keep these aligned with the
+ * order in update_effective_name(). */
+#define NAME_PROPERTY_VISIBLE (1u << 0)
+#define NAME_PROPERTY_NET     (1u << 1)
+#define NAME_PROPERTY_WM      (1u << 2)
+#define NAME_PROPERTY_ALL     (NAME_PROPERTY_VISIBLE | NAME_PROPERTY_NET | NAME_PROPERTY_WM)
+
 /* Keep 0-7 in sync with the numbers in the WindowState enum. Yeah I'm
  * a loser.
  */
@@ -78,6 +85,8 @@ struct _WnckWindowPrivate
   GdkRectangle icon_geometry;
   char *name;
   char *icon_name;
+  Atom name_atom;
+  Atom icon_name_atom;
   char *session_id;
   char *session_id_utf8;
   char *role;
@@ -148,6 +157,8 @@ struct _WnckWindowPrivate
   guint need_update_state : 1;
   guint need_update_wm_state : 1;
   guint need_update_icon_name : 1;
+  guint name_update_mask;
+  guint icon_name_update_mask;
   guint need_update_workspace : 1;
   guint need_update_actions : 1;
   guint need_update_wintype : 1;
@@ -526,6 +537,10 @@ _wnck_window_create (Window      xwindow,
   window->priv->need_update_name = TRUE;
   window->priv->need_update_state = TRUE;
   window->priv->need_update_icon_name = TRUE;
+  window->priv->name_atom = None;
+  window->priv->icon_name_atom = None;
+  window->priv->name_update_mask = NAME_PROPERTY_ALL;
+  window->priv->icon_name_update_mask = NAME_PROPERTY_ALL;
   window->priv->need_update_wm_state = TRUE;
   window->priv->need_update_workspace = TRUE;
   window->priv->need_update_actions = TRUE;
@@ -2561,6 +2576,12 @@ _wnck_window_process_property_notify (WnckWindow *window,
            xevent->xproperty.atom ==
            _wnck_atom_get ("_NET_WM_VISIBLE_NAME"))
     {
+      if (xevent->xproperty.atom == _wnck_atom_get ("_NET_WM_VISIBLE_NAME"))
+        window->priv->name_update_mask |= NAME_PROPERTY_VISIBLE;
+      else if (xevent->xproperty.atom == _wnck_atom_get ("_NET_WM_NAME"))
+        window->priv->name_update_mask |= NAME_PROPERTY_NET;
+      else
+        window->priv->name_update_mask |= NAME_PROPERTY_WM;
       window->priv->need_update_name = TRUE;
       queue_update (window);
     }
@@ -2571,6 +2592,12 @@ _wnck_window_process_property_notify (WnckWindow *window,
            xevent->xproperty.atom ==
            _wnck_atom_get ("_NET_WM_VISIBLE_ICON_NAME"))
     {
+      if (xevent->xproperty.atom == _wnck_atom_get ("_NET_WM_VISIBLE_ICON_NAME"))
+        window->priv->icon_name_update_mask |= NAME_PROPERTY_VISIBLE;
+      else if (xevent->xproperty.atom == _wnck_atom_get ("_NET_WM_ICON_NAME"))
+        window->priv->icon_name_update_mask |= NAME_PROPERTY_NET;
+      else
+        window->priv->icon_name_update_mask |= NAME_PROPERTY_WM;
       window->priv->need_update_icon_name = TRUE;
       queue_update (window);
     }
@@ -2830,18 +2857,121 @@ update_state (WnckWindow *window)
     }
 }
 
+static char *
+read_name_property (WnckWindow *window,
+                    Atom       atom)
+{
+  Screen *screen = WNCK_SCREEN_XSCREEN (window->priv->screen);
+
+  if (atom == XA_WM_NAME || atom == XA_WM_ICON_NAME)
+    return _wnck_get_text_property (screen, window->priv->xwindow, atom);
+
+  return _wnck_get_utf8_property (screen, window->priv->xwindow, atom);
+}
+
+static char *
+update_effective_name (WnckWindow *window,
+                       gboolean   icon_name,
+                       guint      changed_mask,
+                       Atom      *source_atom)
+{
+  Atom atoms[3];
+  Atom old_source = *source_atom;
+  const char *old_name = icon_name ? window->priv->icon_name : window->priv->name;
+  guint source_index;
+  guint i;
+  char *name;
+
+  if (icon_name)
+    {
+      atoms[0] = _wnck_atom_get ("_NET_WM_VISIBLE_ICON_NAME");
+      atoms[1] = _wnck_atom_get ("_NET_WM_ICON_NAME");
+      atoms[2] = XA_WM_ICON_NAME;
+    }
+  else
+    {
+      atoms[0] = _wnck_atom_get ("_NET_WM_VISIBLE_NAME");
+      atoms[1] = _wnck_atom_get ("_NET_WM_NAME");
+      atoms[2] = XA_WM_NAME;
+    }
+
+  for (source_index = 0; source_index < G_N_ELEMENTS (atoms); source_index++)
+    if (atoms[source_index] == old_source)
+      break;
+
+  /* A changed higher-priority property can replace the cached source. */
+  for (i = 0; i < source_index; i++)
+    {
+      if ((changed_mask & (1u << i)) == 0)
+        continue;
+
+      name = read_name_property (window, atoms[i]);
+      if (name != NULL)
+        {
+          *source_atom = atoms[i];
+          return name;
+        }
+    }
+
+  if (source_index < G_N_ELEMENTS (atoms))
+    {
+      if ((changed_mask & (1u << source_index)) == 0)
+        return g_strdup (old_name);
+
+      name = read_name_property (window, atoms[source_index]);
+      if (name != NULL)
+        return name;
+
+      /* The active property was removed or made invalid. Fall through to the
+       * lower-priority properties only now. */
+      for (i = source_index + 1; i < G_N_ELEMENTS (atoms); i++)
+        {
+          name = read_name_property (window, atoms[i]);
+          if (name != NULL)
+            {
+              *source_atom = atoms[i];
+              return name;
+            }
+        }
+
+      *source_atom = None;
+      return NULL;
+    }
+
+  /* No property currently supplies a name. Inspect only properties reported
+   * changed, in precedence order. On initial construction the mask contains
+   * every property, so this is the normal full fallback lookup. */
+  for (i = 0; i < G_N_ELEMENTS (atoms); i++)
+    {
+      if ((changed_mask & (1u << i)) == 0)
+        continue;
+
+      name = read_name_property (window, atoms[i]);
+      if (name != NULL)
+        {
+          *source_atom = atoms[i];
+          return name;
+        }
+    }
+
+  *source_atom = None;
+  return NULL;
+}
+
 static void
 update_name (WnckWindow *window)
 {
   char *new_name;
+  guint changed_mask;
 
   if (!window->priv->need_update_name)
     return;
 
   window->priv->need_update_name = FALSE;
-
-  new_name = _wnck_get_name (WNCK_SCREEN_XSCREEN (window->priv->screen),
-                             window->priv->xwindow);
+  changed_mask = window->priv->name_update_mask;
+  window->priv->name_update_mask = 0;
+  new_name = update_effective_name (window, FALSE, changed_mask,
+                                    &window->priv->name_atom);
 
   if (g_strcmp0 (window->priv->name, new_name) != 0)
     window->priv->need_emit_name_changed = TRUE;
@@ -2853,15 +2983,17 @@ update_name (WnckWindow *window)
 static void
 update_icon_name (WnckWindow *window)
 {
-  char *new_name = NULL;
+  char *new_name;
+  guint changed_mask;
 
   if (!window->priv->need_update_icon_name)
     return;
 
   window->priv->need_update_icon_name = FALSE;
-
-  new_name = _wnck_get_icon_name (WNCK_SCREEN_XSCREEN (window->priv->screen),
-                                  window->priv->xwindow);
+  changed_mask = window->priv->icon_name_update_mask;
+  window->priv->icon_name_update_mask = 0;
+  new_name = update_effective_name (window, TRUE, changed_mask,
+                                    &window->priv->icon_name_atom);
 
   if (g_strcmp0 (window->priv->icon_name, new_name) != 0)
     window->priv->need_emit_name_changed = TRUE;
