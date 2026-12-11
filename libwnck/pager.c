@@ -2672,14 +2672,6 @@ application_closed_callback       (WnckScreen      *screen,
 }
 
 static void
-window_name_changed_callback      (WnckWindow      *window,
-                                   gpointer         data)
-{
-  WnckPager *pager = WNCK_PAGER (data);
-  wnck_pager_queue_draw_window (pager, window);
-}
-
-static void
 window_state_changed_callback     (WnckWindow      *window,
                                    WnckWindowState  changed,
                                    WnckWindowState  new,
@@ -2843,9 +2835,6 @@ static void
 wnck_pager_connect_window (WnckPager  *pager,
                            WnckWindow *window)
 {
-  g_signal_connect (G_OBJECT (window), "name_changed",
-                    G_CALLBACK (window_name_changed_callback),
-                    pager);
   g_signal_connect (G_OBJECT (window), "state_changed",
                     G_CALLBACK (window_state_changed_callback),
                     pager);
@@ -2898,9 +2887,6 @@ static void
 wnck_pager_disconnect_window (WnckPager  *pager,
                               WnckWindow *window)
 {
-  g_signal_handlers_disconnect_by_func (G_OBJECT (window),
-                                        G_CALLBACK (window_name_changed_callback),
-                                        pager);
   g_signal_handlers_disconnect_by_func (G_OBJECT (window),
                                         G_CALLBACK (window_state_changed_callback),
                                         pager);
